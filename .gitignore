@@ -1,0 +1,19 @@
+# Compiled output
+*.o
+*.out
+matrix_mult
+a.out
+
+# CSV results
+results.csv
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
