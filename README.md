@@ -1,6 +1,6 @@
 # Cache-Aware Matrix Multiplication
 
-A hands-on exploration of how **cache behavior** affects matrix multiplication performance. Built as a supplement to my Computer Architecture course to develop intuition for memory hierarchy, spatial/temporal locality, and parallel execution.
+A hands-on exploration of how **cache behavior and GPU parallelism** affect matrix multiplication performance — from a naive CPU implementation to Metal GPU kernels on Apple Silicon. Built as a supplement to my Computer Architecture course to develop intuition for memory hierarchy, spatial/temporal locality, and massively parallel execution.
 
 ---
 
@@ -17,34 +17,43 @@ A hands-on exploration of how **cache behavior** affects matrix multiplication p
 
 ## Background
 
-Matrix multiplication is an O(n³) operation — every element of the result requires a full dot product over a row and a column. The naive ijk loop order is simple, but it accesses matrix B column-by-column in memory (column-major traversal of a row-major array), causing **cache misses on nearly every inner-loop access** for large matrices.
+Matrix multiplication is an O(n³) operation — every element of the result requires a full dot product over a row and column. The naive `ijk` loop order is simple but accesses matrix B column-by-column in memory (column-major traversal of a row-major array), causing **cache misses on nearly every inner-loop access** at large matrix sizes.
 
-This project benchmarks five implementations of the same computation to isolate the impact of:
+This project benchmarks seven implementations to isolate the impact of:
 
-- **Loop reordering** — change access patterns to be row-major
-- **Cache blocking (tiling)** — partition matrices into sub-blocks that fit in L1/L2 cache
-- **Parallelism** — spread work across CPU cores with `std::thread` and OpenMP
-
-All methods are tested on square `n × n` matrices of `int` values and timed with `std::chrono::high_resolution_clock`.
+- **Loop reordering** — change access patterns to be row-major (better spatial locality)
+- **Cache blocking / tiling** — partition matrices into sub-blocks that fit in L1/L2 cache (better temporal locality)
+- **CPU parallelism** — spread work across cores with `std::thread` and OpenMP
+- **GPU parallelism** — thousands of concurrent shader threads via Apple Metal, exploiting threadgroup shared memory
 
 ---
 
 ## Algorithms
 
+### CPU Methods
+
 | Method | Key Idea |
 |--------|----------|
 | **Naive (ijk)** | Baseline triple nested loop. Inner loop walks column-major through B → frequent cache misses. |
-| **Cache-Optimized (ikj)** | Reorders loops so the inner loop always strides row-major through B. Improves spatial locality. |
-| **Blocked / Tiled** | Divides matrices into `blockSize × blockSize` tiles. Each tile fits in cache, enabling reuse before eviction (temporal locality). |
-| **std::thread Blocked** | Assigns disjoint row-block ranges to `numThreads` OS threads, each running the blocked kernel independently. |
-| **OpenMP Blocked** | Same blocking strategy, but parallelized with `#pragma omp parallel for` — lower thread-creation overhead than `std::thread`. |
+| **Cache-Optimized (ikj)** | Reorders loops so the inner loop always strides row-major through B. Dramatically improves spatial locality. |
+| **Blocked / Tiled** | Divides matrices into `blockSize × blockSize` tiles. Each tile fits in cache, enabling data reuse before eviction (temporal locality). |
+| **std::thread Blocked** | Assigns disjoint row-block ranges to OS threads, each running the blocked kernel independently. |
+| **OpenMP Blocked** | Same blocking strategy with `#pragma omp parallel for` — lower thread-creation overhead than manual `std::thread`. |
 
-Default parameters (configurable in `main`):
+### GPU Methods (Metal)
+
+| Method | Key Idea |
+|--------|----------|
+| **GPU Naive** | One shader thread per output element; computes the full dot product from global (device) memory. Massively parallel but bandwidth-bound. |
+| **GPU Tiled** | Each threadgroup cooperatively loads a `TILE×TILE` sub-block of A and B into fast threadgroup shared memory before computing. Reduces global memory reads by a factor of `TILE`. |
+
+**Default parameters** (configurable at the top of each source file):
 
 ```
-n          = 2048      // matrix dimension
-blockSize  = 64        // tile size (tuned to L1 cache)
-numThreads = 8         // thread count for std::thread and OpenMP
+n          = 2048   // matrix dimension (CPU benchmark)
+blockSize  = 64     // CPU tile size (tuned to ~L1 cache)
+numThreads = 8      // thread count for std::thread and OpenMP
+TILE       = 16     // GPU threadgroup tile size (2 KB of shared memory per group)
 ```
 
 ---
@@ -53,10 +62,12 @@ numThreads = 8         // thread count for std::thread and OpenMP
 
 ```
 matrix-multiplication-cache-study/
-├── final_matrix_mult.cpp   # All five implementations + timing harness
-├── Makefile                # Build rules (requires OpenMP)
+├── final_matrix_mult.cpp     # CPU benchmark: all five implementations + timing harness
+├── metal_matrix_mult.mm      # GPU benchmark: Metal host code (Objective-C++)
+├── metal_shaders.metal       # Metal GPU kernels (MSL)
+├── Makefile                  # Build rules for CPU and Metal targets
 ├── results/
-│   └── speedup_vs_matrix_size.png   # Speedup chart (see Results below)
+│   └── speedup_vs_matrix_size.png   # CPU speedup chart across matrix sizes
 └── .gitignore
 ```
 
@@ -64,86 +75,88 @@ matrix-multiplication-cache-study/
 
 ## Build & Run
 
-**Requirements:** a C++17 compiler with OpenMP support.
+### Requirements
 
-- **macOS (Homebrew GCC):**
+- **CPU benchmark:** Homebrew GCC with OpenMP (`brew install gcc`)
+- **GPU benchmark:** macOS with Xcode installed; the Metal Toolchain component must be present
+
   ```bash
-  brew install gcc
-  # Then edit Makefile: CXX = g++-14  (or whichever version was installed)
+  # If you get "missing Metal Toolchain":
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+    xcodebuild -downloadComponent MetalToolchain
   ```
-- **Linux (GCC):** OpenMP is included by default.
 
-**Build and run:**
+### Build
+
 ```bash
-make
+make          # builds both: ./matrix_mult and ./metal_matrix_mult
+make cpu      # CPU only
+make metal    # GPU only
+make clean    # removes binaries, .metallib, and CSV outputs
+```
+
+> **Note:** The Makefile defaults to `g++-15`. Adjust the `CXX` variable if your Homebrew GCC version differs (e.g., `g++-14`).
+
+### Run
+
+```bash
+# CPU benchmark (n=2048, ~45 seconds on Apple M4)
 ./matrix_mult
+
+# GPU benchmark (n=256 / 512 / 1024 / 2048, seconds total)
+./metal_matrix_mult
 ```
 
-**Expected output (terminal):**
-```
-Method                 | Time (s)
-----------------------------------
-Naive                  | 42.3
-Cache optimized        | 38.7
-Blocked                | 39.1
-std::thread (8) | 8.9
-OpenMP (8)      | 8.5
-
-Method                 | Time (s) | Speedup
--------------------------------------------
-Naive                  | 42.3 | 1.0x
-Cache optimized        | 38.7 | 1.09x
-Blocked                | 39.1 | 1.08x
-std::thread (8) | 8.9  | 4.75x
-OpenMP (8)      | 8.5  | 4.98x
-```
-
-A `results.csv` file is also written with columns: `Method, Threads, Time, Speedup`.
-
-**Clean up:**
-```bash
-make clean
-```
+Both binaries write CSV output (`results.csv` and `metal_results.csv`) for further analysis.
 
 ---
 
 ## Results
 
-The chart below shows speedup relative to the **Naive baseline** across three matrix sizes (n = 256, 512, 1024) with 8 threads.
+All measurements taken on **Apple M4** (macOS 26.5.1), 8 CPU threads, GPU tile size 16.
+
+### CPU — `n = 2048`
+
+| Method | Time (s) | Speedup vs Naive |
+|--------|----------|-----------------|
+| Naive (ijk) | 39.55 | 1.0× |
+| Cache-Optimized (ikj) | 6.08 | 6.5× |
+| Blocked (tile=64) | 5.92 | 6.7× |
+| std::thread (8 threads) | 1.74 | 22.7× |
+| OpenMP (8 threads) | 1.82 | 21.8× |
+
+### GPU (Metal) — across matrix sizes
+
+| Method | n=256 | n=512 | n=1024 | n=2048 | Speedup vs CPU Naive (n=2048) |
+|--------|-------|-------|--------|--------|-------------------------------|
+| GPU Naive | 0.82 ms | 4.49 ms | 12.0 ms | 56.8 ms | **~697×** |
+| GPU Tiled | 1.31 ms | 3.56 ms | 5.65 ms | 34.0 ms | **~1,163×** |
+
+### CPU speedup across matrix sizes
 
 ![Speedup vs Matrix Size](results/speedup_vs_matrix_size.png)
-
-### Observations
-
-**Single-threaded optimizations (Cache-Optimized, Blocked) show minimal speedup (~1×)**
-
-Both methods hover near 1× across all tested sizes. The likely culprit is the use of `vector<vector<int>>` for matrix storage — each row is a separately heap-allocated array, so even with an optimal access pattern the CPU must chase pointers rather than stride through contiguous memory. The theoretical cache benefit of tiling is undermined by this pointer-indirection overhead.
-
-> **Lesson:** cache-friendly algorithms require cache-friendly data structures. A flat 1D array (`int*`) or `std::array` with manual index arithmetic would show a much larger gap here.
-
-**Parallel methods scale well, converging around 5× with 8 threads**
-
-`std::thread` and OpenMP both reach ~5× speedup at n = 512 and n = 1024, approaching the theoretical 8× maximum for 8 cores. The gap from 8× reflects thread-management overhead and memory-bandwidth contention across cores.
-
-**OpenMP leads at small matrix sizes (n = 256)**
-
-At n = 256, OpenMP achieves ~3.7× while `std::thread` achieves ~2.6×. This is because `std::thread` spawns and joins OS threads on every call — a fixed cost that is proportionally larger when the actual work is small. OpenMP's thread pool avoids this overhead.
-
-**Speedup plateaus after n = 512**
-
-Beyond n = 512, adding matrix size does not increase speedup because both methods are already utilizing all 8 cores fully. The bottleneck shifts from parallelism to memory bandwidth.
 
 ---
 
 ## Key Takeaways
 
-1. **Loop order matters, but data layout matters more.** Reordering loops to achieve row-major access is a necessary but not sufficient condition for cache efficiency — the underlying container must also be contiguous in memory.
+**1. Loop order matters more at scale.**
+Cache-Optimized (ikj) is nearly indistinguishable from Naive at small matrix sizes (as seen in the chart), but delivers a **6.5× speedup at n=2048**. The reason: at small n the entire matrix fits closer to cache; at large n, every column access in the naive loop becomes a guaranteed L2/L3 miss, and the difference compounds with n³ operations.
 
-2. **Parallelism is the biggest lever here.** With 8 threads, both parallel approaches achieve ~5× speedup, far exceeding any single-threaded optimization.
+**2. Cache blocking adds modest further gain.**
+Blocked tiling adds ~3% improvement over the already-reordered ikj loop. The ceiling is lower than theory predicts because `vector<vector<int>>` stores rows as separately heap-allocated arrays — the CPU must chase pointers between rows, which undermines the spatial locality benefit of tiling. A flat 1D array would show a larger gap.
 
-3. **OpenMP is preferable for bursty or small workloads.** Its thread pool avoids per-call thread creation cost, making it more efficient than `std::thread` when matrix sizes are small.
+**3. CPU parallelism is the biggest single lever on the CPU side.**
+With 8 threads (std::thread or OpenMP), the parallel blocked kernel hits **~22.7×** over naive — far exceeding any single-threaded optimization. This dwarfs the cache-optimization gains in absolute terms.
 
-4. **Tile size selection is non-trivial.** `blockSize = 64` was chosen to keep each tile (~16 KB for `int`) within typical L1 cache (32–64 KB), but optimal tuning is hardware-specific.
+**4. OpenMP and std::thread are nearly equivalent at large sizes.**
+At n=256, OpenMP leads due to its thread pool (no per-call thread spawn cost). At n=2048 both are within 5% of each other — the parallel work dominates and the thread-management overhead is negligible.
+
+**5. The GPU is in a different performance tier entirely.**
+GPU Tiled at n=2048 finishes in **34 ms** vs **39.55 s** for CPU Naive — a **1,163× speedup**. Even compared against the best CPU result (std::thread at 1.74 s), the GPU is still **51× faster**. The M4's unified memory architecture means no CPU-to-GPU data transfer penalty; `MTLResourceStorageModeShared` buffers are accessed directly by both cores.
+
+**6. GPU tiling crosses over around n=512.**
+GPU Tiled is slower than GPU Naive at n=256 (threadgroup synchronization overhead dominates when the problem is tiny), but gains the upper hand at n=512 and delivers a **2.1× improvement** over GPU Naive at n=1024. This mirrors the CPU behavior — cache optimizations only pay off when the working set stops fitting in fast memory.
 
 ---
 
