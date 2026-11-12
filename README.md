@@ -121,15 +121,14 @@ Both binaries write CSV output (`results.csv` and `metal_results.csv`) for furth
 
 | Method | n=256 | n=512 | n=1024 | n=2048 |
 |--------|-------|-------|--------|--------|
-| **Naive (ijk)** | 22.6 ms · 1.0× | 180 ms · 1.0× | 1.88 s · 1.0× | 28.8 s · 1.0× |
-| **Cache-Opt (ikj)** | 10.6 ms · 2.1× | 75.7 ms · 2.4× | 596 ms · 3.2× | 4.69 s · 6.1× |
-| **Blocked (tile=64)** | 9.07 ms · 2.5× | 81.7 ms · 2.2× | 652 ms · 2.9× | 5.89 s · 4.9× |
-| **std::thread (8)** | ⚠ FAIL† | 14.1 ms · 12.7× | 157 ms · 12.0× | 1.72 s · 16.7× |
-| **OpenMP (8)** | 2.38 ms · 9.5× | 13.9 ms · 12.9× | 194 ms · 9.7× | 1.65 s · 17.5× |
+| **Naive (ijk)** | 21.7 ms · 1.0× | 179 ms · 1.0× | 1.85 s · 1.0× | 27.4 s · 1.0× |
+| **Cache-Opt (ikj)** | 9.76 ms · 2.2× | 75.5 ms · 2.4× | 594 ms · 3.1× | 4.65 s · 5.9× |
+| **Blocked (tile=64)** | 9.01 ms · 2.4× | 75.2 ms · 2.4× | 669 ms · 2.8× | 6.27 s · 4.4× |
+| **std::thread (8)** | 1.95 ms · 11.1× | 13.7 ms · 13.0× | 166 ms · 11.1× | 1.56 s · 17.5× |
+| **OpenMP (8)** | 3.27 ms · 6.6× | 14.3 ms · 12.5× | 192 ms · 9.6× | 1.60 s · 17.1× |
 
-† See [Known Issue](#known-issue-stdthread-race-condition-at-small-n) below.
-
-All optimized methods produce output that exactly matches the Naive reference (integer arithmetic, verified element-by-element).
+All optimized methods produce output that exactly matches the Naive reference (integer arithmetic, verified element-by-element).  
+See [Bug Found by Correctness Testing](#bug-found-by-correctness-testing) for a race condition in an earlier version of `worker_blocked` that this sweep caught.
 
 ### GPU (Metal) — across matrix sizes
 
@@ -164,13 +163,22 @@ At n=2048, Cache-Opt (ikj) and Blocked are within ~1–2% of each other, and **t
 
 ---
 
-## Known Issue: std::thread Race Condition at Small n
+## Bug Found by Correctness Testing
 
-`multiply_blocked_parallel` divides work by passing row ranges `[startBlock, endBlock)` to `worker_blocked`. Inside `worker_blocked`, the inner `i` loop runs from `ii` to `min(ii + blockSize, n)` — not bounded by `endBlock`.
+Adding the element-by-element correctness check immediately caught a data race in `multiply_blocked_parallel` that was invisible during single-size runs at n=2048.
 
-When `n / numThreads < blockSize` (e.g., n=256, numThreads=8 → 32 < 64), thread 0's row range is `[0, 32)` but its `i` loop walks rows 0–63. Thread 1's row range is `[32, 64)` and its `i` loop also walks rows 32–95. Threads 0 and 1 simultaneously write to rows 32–63 of C without synchronization — a data race.
+**The race.** `multiply_blocked_parallel` splits rows by passing `[startBlock, endBlock)` to each `worker_blocked` thread. Inside that function, `i_end` was computed as `min(ii + blockSize, n)` — bounded by the full matrix dimension, not by the thread's assigned row ceiling. When `n / numThreads < blockSize` (here: 256/8 = 32 < 64), thread 0's assigned range is rows [0, 32) but its `i` loop walked rows 0–63. Thread 1's assigned range is [32, 64) but its `i` loop also walked rows 32–95. Both threads wrote to rows 32–63 of C concurrently with no synchronization.
 
-This is confirmed by the FAIL at n=256 in the correctness check. It passes for n ≥ 512 because `n/numThreads ≥ blockSize` (512/8 = 64 = blockSize). The fix is a one-line change in `worker_blocked`: replace `min(ii + blockSize, n)` with `min(ii + blockSize, endBlock)` for `i_end`.
+**How the check caught it.** Running the benchmark at n=256 (where the original code had only ever been tested at n=2048) produced a `FAIL` on the element-by-element comparison against the naive reference. The race doesn't fire at n≥512 because `n/numThreads = 512/8 = 64 = blockSize`, so each thread's row range exactly spans one tile and the overlap disappears.
+
+**The fix.** One line in `worker_blocked` ([`final_matrix_mult.cpp:22`](final_matrix_mult.cpp)):
+
+```diff
+- int i_end = min(ii + blockSize, n);
++ int i_end = min(ii + blockSize, endBlock);
+```
+
+This bounds the tile's row range to the thread's assigned ceiling. `k_end` and `j_end` remain bounded by `n` because those dimensions are shared across all threads. After the fix, all five methods pass at all four matrix sizes.
 
 ---
 
@@ -191,8 +199,8 @@ GPU Tiled at n=2048 finishes in 34 ms vs 28.8 s for CPU Naive — an **~847× sp
 **5. GPU tiling crosses over around n=512.**
 GPU Tiled is slower than GPU Naive at n=256 — threadgroup synchronization overhead dominates when the problem is small. It gains the upper hand at n=512 and delivers 2.1× over GPU Naive at n=1024.
 
-**6. Uncovering a concurrency bug.**
-The correctness sweep at n=256 revealed a data race in `multiply_blocked_parallel`: the blocked worker's inner row loop is not bounded by the thread's assigned row range, causing thread overlap when `n/numThreads < blockSize`. The fix requires bounding `i_end` by `endBlock`, not just by `n`.
+**6. Testing at multiple sizes caught a concurrency bug.**
+Running the correctness sweep at n=256 revealed a data race in `multiply_blocked_parallel` that was invisible at n=2048: the blocked worker's inner row loop was bounded by `n` instead of `endBlock`, so adjacent threads wrote to overlapping row ranges when `n/numThreads < blockSize`. A one-line fix resolved it; all methods now pass at all sizes.
 
 ---
 

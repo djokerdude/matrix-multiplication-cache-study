@@ -19,7 +19,7 @@ void worker_blocked(int startBlock, int endBlock, int n, int blockSize,
         for (int kk = 0; kk < n; kk += blockSize)
             for (int jj = 0; jj < n; jj += blockSize) {
 
-                int i_end = min(ii + blockSize, n);
+                int i_end = min(ii + blockSize, endBlock);
                 int k_end = min(kk + blockSize, n);
                 int j_end = min(jj + blockSize, n);
 
