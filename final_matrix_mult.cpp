@@ -130,88 +130,96 @@ double time_function(function<void()> func) {
     return chrono::duration<double>(end - start).count();
 }
 
+// Returns true only if every element of X matches Y (exact integer equality).
+bool matrices_equal(const vector<vector<int>>& X, const vector<vector<int>>& Y, int n) {
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++)
+            if (X[i][j] != Y[i][j]) return false;
+    return true;
+}
 
 int main() {
+    // Fixed seed so results are reproducible across runs.
+    srand(42);
+
     ofstream file("results.csv");
-    file << "Methods, Threads, Time, Speedup\n";
-    int n = 2048;
+    file << "Method,MatrixSize,Threads,Time,Speedup\n";
+
     int blockSize = 64;
     int numThreads = 8;
+    vector<int> sizes = {256, 512, 1024, 2048};
 
-    vector<vector<int>> A(n, vector<int>(n));
-    vector<vector<int>> Bmat(n, vector<int>(n));
-    vector<vector<int>> C(n, vector<int>(n, 0));
+    for (int n : sizes) {
+        vector<vector<int>> A(n, vector<int>(n));
+        vector<vector<int>> Bmat(n, vector<int>(n));
+        vector<vector<int>> C(n, vector<int>(n, 0));
+        vector<vector<int>> Cref;
 
-    srand(time(0));
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++) {
+                A[i][j] = rand() % 10;
+                Bmat[i][j] = rand() % 10;
+            }
 
-    // Fill matrices
-    for (int i = 0; i < n; i++)
-        for (int j = 0; j < n; j++) {
-            A[i][j] = rand() % 10;
-            Bmat[i][j] = rand() % 10;
-        }
+        cout << "\n=== n = " << n << " ===\n";
+        cout << "Method                 | Time (s)   | Speedup   | Correct\n";
+        cout << "-------------------------------------------------------------\n";
 
-    cout << "Method                 | Time (s)\n";
-    cout << "----------------------------------\n";
+        // Naive — also the correctness reference; Cref is saved after this run.
+        resetMatrix(C, n);
+        double t_naive = time_function([&]() {
+            multiply_naive(n, A, Bmat, C);
+        });
+        Cref = C;
+        double baseline = t_naive;
+        cout << "Naive                  | " << t_naive << " | 1.0x      | (baseline)\n";
+        file << "Naive," << n << ",1," << t_naive << ",1.0\n";
 
-    // 🔹 Naive
-    resetMatrix(C, n);
-    double t_naive = time_function([&]() {
-        multiply_naive(n, A, Bmat, C);
-    });
-    cout << "Naive                  | " << t_naive << "\n";
-    file << "Naive,1," << t_naive << ",1.0\n";
+        // 🔹 Cache optimized
+        resetMatrix(C, n);
+        double t_cache = time_function([&]() {
+            multiply_cache(n, A, Bmat, C);
+        });
+        cout << "Cache optimized        | " << t_cache
+             << " | " << baseline / t_cache << "x | "
+             << (matrices_equal(C, Cref, n) ? "PASS" : "FAIL") << "\n";
+        file << "Cache Optimized," << n << ",1," << t_cache << "," << baseline / t_cache << "\n";
 
-    double baseline = t_naive;
+        // 🔹 Blocked
+        resetMatrix(C, n);
+        double t_blocked = time_function([&]() {
+            multiply_blocked(n, blockSize, A, Bmat, C);
+        });
+        cout << "Blocked                | " << t_blocked
+             << " | " << baseline / t_blocked << "x | "
+             << (matrices_equal(C, Cref, n) ? "PASS" : "FAIL") << "\n";
+        file << "Blocked," << n << ",1," << t_blocked << "," << baseline / t_blocked << "\n";
 
-    // 🔹 Cache optimized
-    resetMatrix(C, n);
-    double t_cache = time_function([&]() {
-        multiply_cache(n, A, Bmat, C);
-    });
-    cout << "Cache optimized        | " << t_cache << "\n";
-    file << "Cache Optimized,1," << t_cache << "," << baseline / t_cache << "\n";
+        // 🔹 std::thread
+        resetMatrix(C, n);
+        double t_thread = time_function([&]() {
+            multiply_blocked_parallel(n, blockSize, numThreads, A, Bmat, C);
+        });
+        cout << "std::thread (" << numThreads << ")     | " << t_thread
+             << " | " << baseline / t_thread << "x | "
+             << (matrices_equal(C, Cref, n) ? "PASS" : "FAIL") << "\n";
+        file << "std::thread," << n << "," << numThreads << "," << t_thread
+             << "," << baseline / t_thread << "\n";
 
-    // 🔹 Blocked
-    resetMatrix(C, n);
-    double t_blocked = time_function([&]() {
-        multiply_blocked(n, blockSize, A, Bmat, C);
-    });
-    cout << "Blocked                | " << t_blocked << "\n";
-    file << "Blocked,1," << t_blocked << "," << baseline / t_blocked << "\n";
+        // 🔹 OpenMP
+        resetMatrix(C, n);
+        omp_set_num_threads(numThreads);
+        double t_omp = time_function([&]() {
+            multiply_blocked_omp(n, blockSize, A, Bmat, C);
+        });
+        cout << "OpenMP (" << numThreads << ")          | " << t_omp
+             << " | " << baseline / t_omp << "x | "
+             << (matrices_equal(C, Cref, n) ? "PASS" : "FAIL") << "\n";
+        file << "OpenMP," << n << "," << numThreads << "," << t_omp
+             << "," << baseline / t_omp << "\n";
+    }
 
-    // 🔹 std::thread
-    resetMatrix(C, n);
-    double t_thread = time_function([&]() {
-        multiply_blocked_parallel(n, blockSize, numThreads, A, Bmat, C);
-    });
-    cout << "std::thread (" << numThreads << ") | " << t_thread << "\n";
-    file << "std::thread," << numThreads << "," << t_thread
-     << "," << baseline / t_thread << "\n";
-    
-    // 🔹 OpenMP
-    resetMatrix(C, n);
-    omp_set_num_threads(numThreads);
-
-    double t_omp = time_function([&]() {
-        multiply_blocked_omp(n, blockSize, A, Bmat, C);
-    });
-    cout << "OpenMP (" << numThreads << ")      | " << t_omp << "\n";
-    file << "OpenMP," << numThreads << "," << t_omp
-     << "," << baseline / t_omp << "\n";
-
-    cout << "Method                 | Time (s) | Speedup\n";
-    cout << "-------------------------------------------\n";
-    cout << "Naive                  | " << t_naive
-     << " | 1.0x\n";
-    cout << "Cache optimized        | " << t_cache
-     << " | " << baseline / t_cache << "x\n";
-    cout << "Blocked                | " << t_blocked
-     << " | " << baseline / t_blocked << "x\n";
-    cout << "std::thread (" << numThreads << ") | " << t_thread
-     << " | " << baseline / t_thread << "x\n";
-    cout << "OpenMP (" << numThreads << ")      | " << t_omp
-     << " | " << baseline / t_omp << "x\n";
     file.close();
+    cout << "\nResults written to results.csv\n";
     return 0;
 }

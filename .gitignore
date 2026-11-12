@@ -2,15 +2,25 @@
 *.o
 *.out
 matrix_mult
+metal_matrix_mult
 a.out
 
-# CSV results
+# Compiled Metal library
+*.metallib
+*.air
+
+# CSV results (generated; not committed)
 results.csv
+metal_results.csv
+results/frames.csv
 
 # macOS
 .DS_Store
 .AppleDouble
 .LSOverride
+
+# Claude Code
+.claude/
 
 # IDE
 .vscode/

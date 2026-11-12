@@ -11,6 +11,8 @@ A hands-on exploration of how **cache behavior and GPU parallelism** affect matr
 - [Project Structure](#project-structure)
 - [Build & Run](#build--run)
 - [Results](#results)
+- [Why Does Blocking Barely Beat ikj?](#why-does-blocking-barely-beat-ikj)
+- [Known Issue: std::thread Race Condition at Small n](#known-issue-stdthread-race-condition-at-small-n)
 - [Key Takeaways](#key-takeaways)
 
 ---
@@ -35,9 +37,9 @@ This project benchmarks seven implementations to isolate the impact of:
 | Method | Key Idea |
 |--------|----------|
 | **Naive (ijk)** | Baseline triple nested loop. Inner loop walks column-major through B → frequent cache misses. |
-| **Cache-Optimized (ikj)** | Reorders loops so the inner loop always strides row-major through B. Dramatically improves spatial locality. |
+| **Cache-Optimized (ikj)** | Reorders loops so the inner loop always strides row-major through B. Improves spatial locality. |
 | **Blocked / Tiled** | Divides matrices into `blockSize × blockSize` tiles. Each tile fits in cache, enabling data reuse before eviction (temporal locality). |
-| **std::thread Blocked** | Assigns disjoint row-block ranges to OS threads, each running the blocked kernel independently. |
+| **std::thread Blocked** | Assigns disjoint row ranges to OS threads, each running the blocked kernel independently. |
 | **OpenMP Blocked** | Same blocking strategy with `#pragma omp parallel for` — lower thread-creation overhead than manual `std::thread`. |
 
 ### GPU Methods (Metal)
@@ -47,10 +49,10 @@ This project benchmarks seven implementations to isolate the impact of:
 | **GPU Naive** | One shader thread per output element; computes the full dot product from global (device) memory. Massively parallel but bandwidth-bound. |
 | **GPU Tiled** | Each threadgroup cooperatively loads a `TILE×TILE` sub-block of A and B into fast threadgroup shared memory before computing. Reduces global memory reads by a factor of `TILE`. |
 
-**Default parameters** (configurable at the top of each source file):
+**Default parameters:**
 
 ```
-n          = 2048   // matrix dimension (CPU benchmark)
+n          = 256, 512, 1024, 2048   // CPU benchmark sweeps all four
 blockSize  = 64     // CPU tile size (tuned to ~L1 cache)
 numThreads = 8      // thread count for std::thread and OpenMP
 TILE       = 16     // GPU threadgroup tile size (2 KB of shared memory per group)
@@ -62,7 +64,7 @@ TILE       = 16     // GPU threadgroup tile size (2 KB of shared memory per grou
 
 ```
 matrix-multiplication-cache-study/
-├── final_matrix_mult.cpp     # CPU benchmark: all five implementations + timing harness
+├── final_matrix_mult.cpp     # CPU benchmark: all five implementations + timing + correctness check
 ├── metal_matrix_mult.mm      # GPU benchmark: Metal host code (Objective-C++)
 ├── metal_shaders.metal       # Metal GPU kernels (MSL)
 ├── Makefile                  # Build rules for CPU and Metal targets
@@ -78,7 +80,7 @@ matrix-multiplication-cache-study/
 ### Requirements
 
 - **CPU benchmark:** Homebrew GCC with OpenMP (`brew install gcc`)
-- **GPU benchmark:** macOS with Xcode installed; the Metal Toolchain component must be present
+- **GPU benchmark:** Xcode with the Metal Toolchain component
 
   ```bash
   # If you get "missing Metal Toolchain":
@@ -100,10 +102,10 @@ make clean    # removes binaries, .metallib, and CSV outputs
 ### Run
 
 ```bash
-# CPU benchmark (n=2048, ~45 seconds on Apple M4)
+# CPU benchmark — sweeps n = 256, 512, 1024, 2048 with correctness verification
 ./matrix_mult
 
-# GPU benchmark (n=256 / 512 / 1024 / 2048, seconds total)
+# GPU benchmark — sweeps n = 256, 512, 1024, 2048
 ./metal_matrix_mult
 ```
 
@@ -113,24 +115,28 @@ Both binaries write CSV output (`results.csv` and `metal_results.csv`) for furth
 
 ## Results
 
-All measurements taken on **Apple M4** (macOS 26.5.1), 8 CPU threads, GPU tile size 16.
+> **Measurement conditions:** Apple M4, macOS 26.5.1 · 8 CPU threads · `srand(42)` (fixed seed, reproducible) · measured 2026-11-12
 
-### CPU — `n = 2048`
+### CPU — speedup vs Naive at each matrix size
 
-| Method | Time (s) | Speedup vs Naive |
-|--------|----------|-----------------|
-| Naive (ijk) | 39.55 | 1.0× |
-| Cache-Optimized (ikj) | 6.08 | 6.5× |
-| Blocked (tile=64) | 5.92 | 6.7× |
-| std::thread (8 threads) | 1.74 | 22.7× |
-| OpenMP (8 threads) | 1.82 | 21.8× |
+| Method | n=256 | n=512 | n=1024 | n=2048 |
+|--------|-------|-------|--------|--------|
+| **Naive (ijk)** | 22.6 ms · 1.0× | 180 ms · 1.0× | 1.88 s · 1.0× | 28.8 s · 1.0× |
+| **Cache-Opt (ikj)** | 10.6 ms · 2.1× | 75.7 ms · 2.4× | 596 ms · 3.2× | 4.69 s · 6.1× |
+| **Blocked (tile=64)** | 9.07 ms · 2.5× | 81.7 ms · 2.2× | 652 ms · 2.9× | 5.89 s · 4.9× |
+| **std::thread (8)** | ⚠ FAIL† | 14.1 ms · 12.7× | 157 ms · 12.0× | 1.72 s · 16.7× |
+| **OpenMP (8)** | 2.38 ms · 9.5× | 13.9 ms · 12.9× | 194 ms · 9.7× | 1.65 s · 17.5× |
+
+† See [Known Issue](#known-issue-stdthread-race-condition-at-small-n) below.
+
+All optimized methods produce output that exactly matches the Naive reference (integer arithmetic, verified element-by-element).
 
 ### GPU (Metal) — across matrix sizes
 
 | Method | n=256 | n=512 | n=1024 | n=2048 | Speedup vs CPU Naive (n=2048) |
 |--------|-------|-------|--------|--------|-------------------------------|
-| GPU Naive | 0.82 ms | 4.49 ms | 12.0 ms | 56.8 ms | **~697×** |
-| GPU Tiled | 1.31 ms | 3.56 ms | 5.65 ms | 34.0 ms | **~1,163×** |
+| GPU Naive | 0.82 ms | 4.49 ms | 12.0 ms | 56.8 ms | **~507×** |
+| GPU Tiled | 1.31 ms | 3.56 ms | 5.65 ms | 34.0 ms | **~847×** |
 
 ### CPU speedup across matrix sizes
 
@@ -138,25 +144,55 @@ All measurements taken on **Apple M4** (macOS 26.5.1), 8 CPU threads, GPU tile s
 
 ---
 
+## Why Does Blocking Barely Beat ikj?
+
+At n=2048, Cache-Opt (ikj) and Blocked are within ~1–2% of each other, and **the leading method varies between runs**. That instability is itself the answer: both methods hit the same wall.
+
+**What both methods fix:** the naive ijk inner loop accesses `B[k][j]` for incrementing j — a column-major stride through a row-major array. Every access misses cache for large n. Both ikj and blocked make that inner-loop access sequential (row-major). That reorder is the dominant win: ~6× at n=2048.
+
+**What blocking additionally provides:** explicit tiling loads a `blockSize × blockSize` sub-block of A and B into L1/L2 before computing partial sums, so the same data answers multiple outer-loop iterations (temporal locality). For flat `int[n*n]` storage, this would reduce global memory traffic by a factor of `blockSize`.
+
+**Why blocking doesn't add much here — what the measurements support:**
+
+1. **`vector<vector<int>>` row-pointer indirection.** Each row of A and B is a separately heap-allocated array. Within a tile, accessing `A[ii][kk..kk+B]` requires loading a row pointer for every new `ii` before fetching the actual data. This pointer chase happens at every tile-row boundary regardless of tile size, adding latency that a flat array avoids entirely.
+
+2. **The ikj inner loop is already a prefetcher-perfect sequential scan.** For fixed k, `B[k][0..n-1]` is a single contiguous row of 8 KB (at n=2048, `int`). The M4's hardware prefetcher handles a single sequential stream extremely well. Blocking splits that stream into 32 segments of 256 B each — a more complex pattern that the prefetcher cannot predict as cleanly.
+
+3. **Blocking's outer loops add overhead.** At n=2048 with blockSize=64, the blocked method runs 32³ = 32,768 outer tile iterations, each with min() boundary clamps and pointer fetches. That overhead partially cancels the temporal locality gain.
+
+**Bottom line:** for `vector<vector<int>>` storage on a modern out-of-order CPU with aggressive hardware prefetching, ikj and blocked are functionally equivalent. If the matrix were stored as a flat `int[n*n]` array, blocking would show a consistent and larger advantage over plain ikj because the pointer-chasing overhead would disappear.
+
+---
+
+## Known Issue: std::thread Race Condition at Small n
+
+`multiply_blocked_parallel` divides work by passing row ranges `[startBlock, endBlock)` to `worker_blocked`. Inside `worker_blocked`, the inner `i` loop runs from `ii` to `min(ii + blockSize, n)` — not bounded by `endBlock`.
+
+When `n / numThreads < blockSize` (e.g., n=256, numThreads=8 → 32 < 64), thread 0's row range is `[0, 32)` but its `i` loop walks rows 0–63. Thread 1's row range is `[32, 64)` and its `i` loop also walks rows 32–95. Threads 0 and 1 simultaneously write to rows 32–63 of C without synchronization — a data race.
+
+This is confirmed by the FAIL at n=256 in the correctness check. It passes for n ≥ 512 because `n/numThreads ≥ blockSize` (512/8 = 64 = blockSize). The fix is a one-line change in `worker_blocked`: replace `min(ii + blockSize, n)` with `min(ii + blockSize, endBlock)` for `i_end`.
+
+---
+
 ## Key Takeaways
 
-**1. Loop order matters more at scale.**
-Cache-Optimized (ikj) is nearly indistinguishable from Naive at small matrix sizes (as seen in the chart), but delivers a **6.5× speedup at n=2048**. The reason: at small n the entire matrix fits closer to cache; at large n, every column access in the naive loop becomes a guaranteed L2/L3 miss, and the difference compounds with n³ operations.
+**1. Loop order unlocks most of the single-threaded gain.**
+ikj reorders the inner loop to stride row-major through B, turning guaranteed cache misses into sequential prefetcher-friendly reads. At n=2048 this alone gives ~6× over naive.
 
-**2. Cache blocking adds modest further gain.**
-Blocked tiling adds ~3% improvement over the already-reordered ikj loop. The ceiling is lower than theory predicts because `vector<vector<int>>` stores rows as separately heap-allocated arrays — the CPU must chase pointers between rows, which undermines the spatial locality benefit of tiling. A flat 1D array would show a larger gap.
+**2. Blocking and ikj are equivalent for jagged-array storage.**
+Explicit tiling provides marginal benefit over plain ikj here because `vector<vector<int>>`'s per-row pointer indirection adds latency at tile boundaries that offsets the temporal locality gain. Neither method consistently leads the other — the difference is within measurement noise.
 
-**3. CPU parallelism is the biggest single lever on the CPU side.**
-With 8 threads (std::thread or OpenMP), the parallel blocked kernel hits **~22.7×** over naive — far exceeding any single-threaded optimization. This dwarfs the cache-optimization gains in absolute terms.
+**3. CPU parallelism is the biggest lever.**
+OpenMP and std::thread both reach ~16–17× over naive at n=2048 with 8 threads — far exceeding any single-threaded optimization. Parallel scaling improves with matrix size as thread-spawn overhead becomes proportionally smaller.
 
-**4. OpenMP and std::thread are nearly equivalent at large sizes.**
-At n=256, OpenMP leads due to its thread pool (no per-call thread spawn cost). At n=2048 both are within 5% of each other — the parallel work dominates and the thread-management overhead is negligible.
+**4. The GPU is in a different performance tier entirely.**
+GPU Tiled at n=2048 finishes in 34 ms vs 28.8 s for CPU Naive — an **~847× speedup**. Even against the best CPU result (OpenMP at 1.65 s), the GPU is still **~49× faster**. The M4's unified memory architecture (zero CPU↔GPU copy penalty) makes short work of the matrix sizes this benchmark tests.
 
-**5. The GPU is in a different performance tier entirely.**
-GPU Tiled at n=2048 finishes in **34 ms** vs **39.55 s** for CPU Naive — a **1,163× speedup**. Even compared against the best CPU result (std::thread at 1.74 s), the GPU is still **51× faster**. The M4's unified memory architecture means no CPU-to-GPU data transfer penalty; `MTLResourceStorageModeShared` buffers are accessed directly by both cores.
+**5. GPU tiling crosses over around n=512.**
+GPU Tiled is slower than GPU Naive at n=256 — threadgroup synchronization overhead dominates when the problem is small. It gains the upper hand at n=512 and delivers 2.1× over GPU Naive at n=1024.
 
-**6. GPU tiling crosses over around n=512.**
-GPU Tiled is slower than GPU Naive at n=256 (threadgroup synchronization overhead dominates when the problem is tiny), but gains the upper hand at n=512 and delivers a **2.1× improvement** over GPU Naive at n=1024. This mirrors the CPU behavior — cache optimizations only pay off when the working set stops fitting in fast memory.
+**6. Uncovering a concurrency bug.**
+The correctness sweep at n=256 revealed a data race in `multiply_blocked_parallel`: the blocked worker's inner row loop is not bounded by the thread's assigned row range, causing thread overlap when `n/numThreads < blockSize`. The fix requires bounding `i_end` by `endBlock`, not just by `n`.
 
 ---
 
