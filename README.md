@@ -12,7 +12,7 @@ A hands-on exploration of how **cache behavior and GPU parallelism** affect matr
 - [Build & Run](#build--run)
 - [Results](#results)
 - [Why Does Blocking Barely Beat ikj?](#why-does-blocking-barely-beat-ikj)
-- [Known Issue: std::thread Race Condition at Small n](#known-issue-stdthread-race-condition-at-small-n)
+- [Bug Found by Correctness Testing](#bug-found-by-correctness-testing)
 - [Key Takeaways](#key-takeaways)
 
 ---
